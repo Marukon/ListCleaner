@@ -1,40 +1,33 @@
-name: Cloud Build APK (Hot Reload)
+name: Build Signed Release APK
 
 on:
   push:
     branches:
-      - main
       - 'fix/**'
       - 'feat/**'
       - 'chore/**'
-  pull_request:
-    branches:
-      - main
   workflow_dispatch:
     inputs:
-      build_type:
-        description: 'APK build type'
-        required: true
-        default: 'debug'
-        type: choice
-        options:
-          - debug
-          - release-unsigned
       run_tests:
-        description: 'Run Debug unit regression tests'
+        description: 'Run Debug unit regression tests (no debug APK built/uploaded)'
         required: true
         default: true
         type: boolean
+      publish_release:
+        description: 'Also publish the signed Release APK to GitHub Releases'
+        required: true
+        default: false
+        type: boolean
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
-  group: cloud-build-${{ github.ref }}-${{ inputs.build_type || 'debug' }}
+  group: release-build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build:
+  build-release:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -82,7 +75,7 @@ jobs:
       - name: Set up Gradle build cache
         uses: gradle/actions/setup-gradle@v4
         with:
-          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          cache-read-only: false
           cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
 
       - name: Set up Android SDK
@@ -105,30 +98,24 @@ jobs:
           test -s "${ANDROID_HOME}/platforms/android-37.0/android.jar"
           test -x "${ANDROID_HOME}/build-tools/36.0.0/aapt2"
 
-      - name: Build APK
+      - name: Prepare Release signing keystore from Actions secrets
         env:
-          BUILD_TYPE: ${{ inputs.build_type || 'debug' }}
+          KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          STORE_TYPE: ${{ secrets.RELEASE_STORE_TYPE }}
         run: |
           set -euo pipefail
-          if [[ "$BUILD_TYPE" == "release-unsigned" ]]; then
-            bash ./gradlew --no-daemon --build-cache --console=plain --stacktrace \
-              -PciArm64Only=false -PallowUnsignedRelease=true :app:assembleRelease 2>&1 | tee cloud-build.log
-            APK="$(find app/build/outputs/apk -type f -name '*.apk' -path '*/release/*' | head -n 1)"
-            OUT="artifacts/ListCleaner-release-unsigned.apk"
-          else
-            bash ./gradlew --no-daemon --build-cache --console=plain --stacktrace \
-              -PciArm64Only=true :app:assembleDebug 2>&1 | tee cloud-build.log
-            APK="$(find app/build/outputs/apk -type f -name '*.apk' -path '*/debug/*' | head -n 1)"
-            OUT="artifacts/ListCleaner-debug-arm64-v8a.apk"
+          if [[ -z "$KEYSTORE_B64" || -z "$STORE_PASS" || -z "$KEY_ALIAS" || -z "$KEY_PASS" ]]; then
+            echo "::error::Missing required signing secrets (RELEASE_KEYSTORE_BASE64, RELEASE_STORE_PASSWORD, RELEASE_KEY_ALIAS, RELEASE_KEY_PASSWORD)."
+            exit 1
           fi
-          test -n "$APK"
-          mkdir -p artifacts
-          cp "$APK" "$OUT"
-          echo "=== Packaged META-INF/xposed ==="
-          unzip -p "$OUT" META-INF/xposed/java_init.list
-          unzip -p "$OUT" META-INF/xposed/module.prop
-          ls -lh "$OUT"
-          echo "artifact_path=$OUT" >> "$GITHUB_ENV"
+          KEYSTORE_PATH="${RUNNER_TEMP}/listcleaner-release.keystore"
+          printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_PATH"
+          test -s "$KEYSTORE_PATH"
+          echo "RELEASE_STORE_FILE=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+          echo "RELEASE_STORE_TYPE=${STORE_TYPE:-PKCS12}" >> "$GITHUB_ENV"
 
       - name: Run Debug unit regression tests
         if: ${{ inputs.run_tests == null || inputs.run_tests == true }}
@@ -136,20 +123,75 @@ jobs:
           set -euo pipefail
           bash ./gradlew --no-daemon --build-cache --console=plain :app:testDebugUnitTest 2>&1 | tee unit-tests.log
 
-      - name: Upload built APK
+      - name: Build and verify signed Release APK
+        env:
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          bash ./gradlew --no-daemon --build-cache --console=plain --stacktrace \
+            -PciArm64Only=false :app:assembleRelease 2>&1 | tee cloud-build.log
+          APK="$(find app/build/outputs/apk -type f -name '*.apk' -path '*/release/*' | head -n 1)"
+          test -n "$APK"
+          SHORT_SHA="$(git rev-parse --short=8 HEAD)"
+          VERSION_NAME="$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n 1)"
+          VERSION_CODE="$(sed -n 's/.*versionCode = \([0-9]*\).*/\1/p' app/build.gradle.kts | head -n 1)"
+          mkdir -p artifacts
+          OUT="artifacts/ListCleaner-v${VERSION_NAME}-${VERSION_CODE}-${SHORT_SHA}-release-signed.apk"
+          cp "$APK" "$OUT"
+          echo "=== Verifying signature ==="
+          "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$OUT"
+          echo "=== Packaged META-INF/xposed ==="
+          unzip -p "$OUT" META-INF/xposed/java_init.list
+          unzip -p "$OUT" META-INF/xposed/module.prop
+          echo "=== Checksum ==="
+          SHA256="$(sha256sum "$OUT" | awk '{print $1}')"
+          echo "$SHA256  $(basename "$OUT")" | tee artifacts/SHA256SUMS.txt
+          ls -lh "$OUT"
+          echo "artifact_path=$OUT" >> "$GITHUB_ENV"
+          echo "release_tag=v${VERSION_NAME}-${VERSION_CODE}-${SHORT_SHA}" >> "$GITHUB_ENV"
+          echo "version_label=v${VERSION_NAME} (${VERSION_CODE})" >> "$GITHUB_ENV"
+          echo "apk_sha256=$SHA256" >> "$GITHUB_ENV"
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/listcleaner-release.keystore"
+
+      - name: Upload signed Release APK artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ListCleaner-cloud-${{ inputs.build_type || 'debug' }}
-          path: ${{ env.artifact_path }}
+          name: ListCleaner-release-signed
+          path: |
+            ${{ env.artifact_path }}
+            artifacts/SHA256SUMS.txt
           if-no-files-found: error
           compression-level: 9
-          retention-days: 14
+          retention-days: 30
+
+      - name: Publish signed Release APK to GitHub Releases
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release == true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          NOTES=$(printf 'Signed Release APK built from `%s` (`%s`).\n\n- **File**: `%s`\n- **SHA-256**: `%s`\n- **API 102**: single-entry `ListCleanerModule` with `autoHotReload=true`\n' \
+            "${GITHUB_REF_NAME}" "$(git rev-parse --short=8 HEAD)" "$(basename "$artifact_path")" "$apk_sha256")
+          if gh release view "$release_tag" >/dev/null 2>&1; then
+            gh release upload "$release_tag" "$artifact_path" artifacts/SHA256SUMS.txt --clobber
+          else
+            gh release create "$release_tag" "$artifact_path" artifacts/SHA256SUMS.txt \
+              --target "$(git rev-parse HEAD)" \
+              --prerelease \
+              --title "ListCleaner ${version_label} (${release_tag})" \
+              --notes "$NOTES"
+          fi
 
       - name: Upload build diagnostics on failure
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: cloud-build-diagnostics-${{ github.run_number }}-${{ github.run_attempt }}
+          name: release-build-diagnostics-${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             sdk-tools.log
             sdk-install.log
