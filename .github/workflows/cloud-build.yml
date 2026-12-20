@@ -98,7 +98,14 @@ jobs:
           test -s "${ANDROID_HOME}/platforms/android-37.0/android.jar"
           test -x "${ANDROID_HOME}/build-tools/36.0.0/aapt2"
 
+      - name: Run Debug unit regression tests
+        if: ${{ inputs.run_tests == null || inputs.run_tests == true }}
+        run: |
+          set -euo pipefail
+          bash ./gradlew --no-daemon --build-cache --console=plain :app:testDebugUnitTest 2>&1 | tee unit-tests.log
+
       - name: Prepare Release signing keystore from Actions secrets
+        id: keystore
         env:
           KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           STORE_PASS: ${{ secrets.RELEASE_STORE_PASSWORD }}
@@ -114,17 +121,13 @@ jobs:
           KEYSTORE_PATH="${RUNNER_TEMP}/listcleaner-release.keystore"
           printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_PATH"
           test -s "$KEYSTORE_PATH"
-          echo "RELEASE_STORE_FILE=$KEYSTORE_PATH" >> "$GITHUB_ENV"
-          echo "RELEASE_STORE_TYPE=${STORE_TYPE:-PKCS12}" >> "$GITHUB_ENV"
-
-      - name: Run Debug unit regression tests
-        if: ${{ inputs.run_tests == null || inputs.run_tests == true }}
-        run: |
-          set -euo pipefail
-          bash ./gradlew --no-daemon --build-cache --console=plain :app:testDebugUnitTest 2>&1 | tee unit-tests.log
+          echo "path=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
+          echo "store_type=${STORE_TYPE:-PKCS12}" >> "$GITHUB_OUTPUT"
 
       - name: Build and verify signed Release APK
         env:
+          RELEASE_STORE_FILE: ${{ steps.keystore.outputs.path }}
+          RELEASE_STORE_TYPE: ${{ steps.keystore.outputs.store_type }}
           RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
