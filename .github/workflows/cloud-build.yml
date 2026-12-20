@@ -1,0 +1,161 @@
+name: Cloud Build APK (Hot Reload)
+
+on:
+  push:
+    branches:
+      - main
+      - 'fix/**'
+      - 'feat/**'
+      - 'chore/**'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'APK build type'
+        required: true
+        default: 'debug'
+        type: choice
+        options:
+          - debug
+          - release-unsigned
+      run_tests:
+        description: 'Run Debug unit regression tests'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-build-${{ github.ref }}-${{ inputs.build_type || 'debug' }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Verify single-entry libxposed API 102 hot reload config
+        run: |
+          set -euo pipefail
+          INIT_FILE="app/src/main/resources/META-INF/xposed/java_init.list"
+          PROP_FILE="app/src/main/resources/META-INF/xposed/module.prop"
+          ENTRIES=$(grep -cve '^[[:space:]]*$' "$INIT_FILE")
+          echo "java_init.list entries: $ENTRIES"
+          cat "$INIT_FILE"
+          if [[ "$ENTRIES" -ne 1 ]]; then
+            echo "::error::libxposed API 102 hot reload requires exactly 1 Java entry class, found $ENTRIES"
+            exit 1
+          fi
+          grep -qx 'minApiVersion=102' "$PROP_FILE"
+          grep -qx 'targetApiVersion=102' "$PROP_FILE"
+          grep -qx 'autoHotReload=true' "$PROP_FILE"
+          echo "libxposed API 102 single-entry hot reload configuration verified."
+
+      - name: Run repository Python checks
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tools -p 'test_sync_lsposed.py'
+          python3 tools/check-source-localization.py
+          python3 tools/check-translation-resources.py
+          python3 tools/check-bilingual-parity.py
+          python3 tools/check-material3-controls.py
+
+      - name: Set up Java 17
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle build cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+
+      - name: Install Android 37 SDK and Build-Tools 36
+        run: |
+          set -euo pipefail
+          if [[ ! -x "${ANDROID_HOME}/cmdline-tools/23.0/bin/sdkmanager" ]]; then
+            sdkmanager "cmdline-tools;23.0" 2>&1 | tee sdk-tools.log
+          fi
+          SDK_MANAGER="${ANDROID_HOME}/cmdline-tools/23.0/bin/sdkmanager"
+          if [[ ! -s "${ANDROID_HOME}/platforms/android-37.0/android.jar" ||
+                ! -x "${ANDROID_HOME}/build-tools/36.0.0/aapt2" ]]; then
+            "$SDK_MANAGER" --channel=3 "platforms;android-37.0" "build-tools;36.0.0" 2>&1 | tee sdk-install.log
+          fi
+          test -s "${ANDROID_HOME}/platforms/android-37.0/android.jar"
+          test -x "${ANDROID_HOME}/build-tools/36.0.0/aapt2"
+
+      - name: Build APK
+        env:
+          BUILD_TYPE: ${{ inputs.build_type || 'debug' }}
+        run: |
+          set -euo pipefail
+          if [[ "$BUILD_TYPE" == "release-unsigned" ]]; then
+            bash ./gradlew --no-daemon --build-cache --console=plain --stacktrace \
+              -PciArm64Only=false -PallowUnsignedRelease=true :app:assembleRelease 2>&1 | tee cloud-build.log
+            APK="$(find app/build/outputs/apk -type f -name '*.apk' -path '*/release/*' | head -n 1)"
+            OUT="artifacts/ListCleaner-release-unsigned.apk"
+          else
+            bash ./gradlew --no-daemon --build-cache --console=plain --stacktrace \
+              -PciArm64Only=true :app:assembleDebug 2>&1 | tee cloud-build.log
+            APK="$(find app/build/outputs/apk -type f -name '*.apk' -path '*/debug/*' | head -n 1)"
+            OUT="artifacts/ListCleaner-debug-arm64-v8a.apk"
+          fi
+          test -n "$APK"
+          mkdir -p artifacts
+          cp "$APK" "$OUT"
+          echo "=== Packaged META-INF/xposed ==="
+          unzip -p "$OUT" META-INF/xposed/java_init.list
+          unzip -p "$OUT" META-INF/xposed/module.prop
+          ls -lh "$OUT"
+          echo "artifact_path=$OUT" >> "$GITHUB_ENV"
+
+      - name: Run Debug unit regression tests
+        if: ${{ inputs.run_tests == null || inputs.run_tests == true }}
+        run: |
+          set -euo pipefail
+          bash ./gradlew --no-daemon --build-cache --console=plain :app:testDebugUnitTest 2>&1 | tee unit-tests.log
+
+      - name: Upload built APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ListCleaner-cloud-${{ inputs.build_type || 'debug' }}
+          path: ${{ env.artifact_path }}
+          if-no-files-found: error
+          compression-level: 9
+          retention-days: 14
+
+      - name: Upload build diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cloud-build-diagnostics-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            sdk-tools.log
+            sdk-install.log
+            cloud-build.log
+            unit-tests.log
+            app/build/reports/
+            build/reports/
+          if-no-files-found: ignore
+          retention-days: 7
